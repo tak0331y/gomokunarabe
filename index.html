@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>五目並べ - Gomoku (対CPU)</title>
+    <!-- Tailwind CSSを読み込み -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Interフォントを使用 -->
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #f4f7f6; }
+        /* カスタムスタイル：石の色に合わせた影 */
+        .shadow-black-piece {
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.5), 0 2px 4px -2px rgba(0, 0, 0, 0.4);
+        }
+        .shadow-white-piece {
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2), 0 2px 4px -2px rgba(0, 0, 0, 0.1), inset 0 0 10px rgba(255, 255, 255, 0.5);
+        }
+    </style>
+</head>
+<body class="p-4 md:p-8 flex items-center justify-center min-h-screen">
+
+    <div id="game-container" class="w-full max-w-xl bg-white p-6 rounded-xl shadow-2xl">
+        <h1 class="text-3xl font-extrabold text-gray-800 text-center mb-4">
+            五目並べ (強化CPU戦)
+        </h1>
+        
+        <!-- ステータス表示エリア -->
+        <div class="flex justify-between items-center mb-4 p-3 bg-gray-100 rounded-lg shadow-inner">
+            <div id="status-message" class="text-xl font-semibold">
+                <span id="current-player-indicator" class="inline-block w-3 h-3 rounded-full mr-2 shadow-black-piece bg-gray-800"></span>
+                <span id="status-text">黒（あなた）の番です</span>
+            </div>
+            
+            <button id="reset-button" class="px-4 py-2 bg-red-500 hover:bg-red-600 text-white font-bold rounded-full transition duration-150 ease-in-out shadow-lg transform hover:scale-105">
+                リセット
+            </button>
+        </div>
+
+        <!-- ゲームボード (Canvas) -->
+        <div class="aspect-square bg-yellow-600 rounded-lg shadow-2xl border-4 border-yellow-800 overflow-hidden">
+            <canvas id="gomoku-canvas" class="w-full h-full"></canvas>
+        </div>
+        
+        <!-- メッセージモーダル -->
+        <div id="modal" class="fixed inset-0 bg-gray-900 bg-opacity-75 hidden items-center justify-center p-4 z-50">
+            <div class="bg-white p-8 rounded-xl shadow-2xl text-center max-w-sm w-full transform transition-all scale-100">
+                <h2 id="modal-header" class="text-3xl font-bold mb-4 text-green-600">勝利！</h2>
+                <p id="modal-text" class="text-lg text-gray-700 mb-6">黒の勝利です！</p>
+                <button id="modal-close" class="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-full transition duration-150 shadow-lg">
+                    もう一度プレイ
+                </button>
+            </div>
+        </div>
+
+    </div>
+
+    <script>
+        // グローバル変数としてFirebaseの変数を定義 (Canvas環境の要件)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        // 盤面とゲームの状態を管理するための定数と変数
+        const BOARD_SIZE = 15; // 盤のマス数 (15x15)
+        const LINE_COLOR = '#000000'; // 線の色 (黒)
+        const BOARD_COLOR = '#e3c690'; // 盤の色 (木目調)
+        
+        let board = Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(0)); // 0: 空, 1: 黒(User), 2: 白(CPU)
+        let currentPlayer = 1; // 1: 黒, 2: 白
+        let gameOver = false;
+        let lastMove = { r: -1, c: -1 }; // 最後に置かれた石の位置 (ハイライト用)
+        
+        let canvas, ctx;
+        let cellSpacing = 0; // マスとマスの間隔 (動的に計算)
+        let boardPadding = 0; // 盤の端の余白 (動的に計算)
+        let stoneRadius = 0; // 石の半径 (動的に計算)
+
+        // UI要素の取得
+        const statusTextElement = document.getElementById('status-text');
+        const playerIndicatorElement = document.getElementById('current-player-indicator');
+        const resetButton = document.getElementById('reset-button');
+        const modal = document.getElementById('modal');
+        const modalHeader = document.getElementById('modal-header');
+        const modalText = document.getElementById('modal-text');
+        const modalCloseButton = document.getElementById('modal-close');
+
+        // AIの評価スコアマップ
+        const SCORE_MAP = {
+            // 絶対的な優先順位
+            WIN: 100000,
+            BLOCK_WIN: 90000, 
+            
+            // 高い優先順位 (オープンな脅威)
+            OPEN_FOUR: 80000, // 相手がブロックしなければ次で勝てる
+            OPEN_THREE: 5000, // 放置すると二つの四連や必勝形につながる
+            
+            // 中程度の優先順位
+            SEMI_FOUR: 3000,  // 片側が塞がれた四連 (相手の阻止が容易)
+            SEMI_THREE: 500, // 片側が塞がれた三連
+            
+            // 低い優先順位
+            OPEN_TWO: 100,
+            CENTER_BONUS: 100, // 中央優位性
+        };
+
+        // ==========================================================
+        // 1. 初期化と描画 (Initialization and Drawing)
+        // ==========================================================
+
+        /**
+         * キャンバスのサイズを親要素に合わせて設定し、描画パラメータを計算します。
+         */
+        function setupCanvas() {
+            canvas = document.getElementById('gomoku-canvas');
+            ctx = canvas.getContext('2d');
+            
+            // 親要素のサイズを取得し、キャンバスに設定 (正方形を維持)
+            const container = canvas.parentElement;
+            const size = Math.min(container.clientWidth, container.clientHeight);
+            canvas.width = size;
+            canvas.height = size;
+
+            // 描画パラメータの計算
+            boardPadding = canvas.width / (BOARD_SIZE + 1);
+            cellSpacing = boardPadding;
+            stoneRadius = cellSpacing * 0.4;
+
+            drawBoard();
+            drawPieces();
+        }
+
+        /**
+         * 五目並べの盤面を描画します。
+         */
+        function drawBoard() {
+            ctx.fillStyle = BOARD_COLOR;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            ctx.strokeStyle = LINE_COLOR;
+            ctx.lineWidth = 1;
+            
+            // 縦線と横線の描画
+            for (let i = 0; i < BOARD_SIZE; i++) {
+                const coord = boardPadding + i * cellSpacing;
+                
+                // 縦線
+                ctx.beginPath();
+                ctx.moveTo(coord, boardPadding);
+                ctx.lineTo(coord, canvas.height - boardPadding);
+                ctx.stroke();
+
+                // 横線
+                ctx.beginPath();
+                ctx.moveTo(boardPadding, coord);
+                ctx.lineTo(canvas.width - boardPadding, coord);
+                ctx.stroke();
+            }
+
+            // 星（Hoshi）の描画
+            const hoshiCoords = [
+                3, 11, 7
+            ];
+
+            ctx.fillStyle = LINE_COLOR;
+            const hoshiRadius = stoneRadius * 0.2;
+
+            for (const row of hoshiCoords) {
+                for (const col of hoshiCoords) {
+                    const x = boardPadding + col * cellSpacing;
+                    const y = boardPadding + row * cellSpacing;
+                    
+                    ctx.beginPath();
+                    ctx.arc(x, y, hoshiRadius, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+        }
+
+        /**
+         * 盤面に配置された石を描画します。
+         */
+        function drawPieces() {
+            for (let r = 0; r < BOARD_SIZE; r++) {
+                for (let c = 0; c < BOARD_SIZE; c++) {
+                    const piece = board[r][c];
+                    if (piece !== 0) {
+                        const x = boardPadding + c * cellSpacing;
+                        const y = boardPadding + r * cellSpacing;
+
+                        ctx.beginPath();
+                        ctx.arc(x, y, stoneRadius, 0, Math.PI * 2);
+                        
+                        // 石の色と影の設定
+                        if (piece === 1) { // 黒
+                            ctx.fillStyle = '#000000';
+                            ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
+                            ctx.shadowBlur = 5;
+                            ctx.shadowOffsetX = 1;
+                            ctx.shadowOffsetY = 1;
+                        } else { // 白
+                            ctx.fillStyle = '#FFFFFF';
+                            ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+                            ctx.shadowBlur = 5;
+                            ctx.shadowOffsetX = 1;
+                            ctx.shadowOffsetY = 1;
+                        }
+
+                        ctx.fill();
+                        
+                        // 影をリセット
+                        ctx.shadowBlur = 0;
+                        ctx.shadowOffsetX = 0;
+                        ctx.shadowOffsetY = 0;
+
+                        // 白石の縁を黒で描画 (視認性向上)
+                        if (piece === 2) {
+                            ctx.strokeStyle = '#333333';
+                            ctx.lineWidth = 1;
+                            ctx.stroke();
+                        }
+
+                        // 最後に置かれた石にハイライトを描画 (オレンジレッドのリング)
+                        if (r === lastMove.r && c === lastMove.c) {
+                            ctx.strokeStyle = '#FF4500'; // オレンジレッド
+                            ctx.lineWidth = 3;
+                            ctx.beginPath();
+                            ctx.arc(x, y, stoneRadius * 0.7, 0, Math.PI * 2);
+                            ctx.stroke();
+                        }
+                    }
+                }
+            }
+        }
+
+        /**
+         * ターン情報やゲームの状態をUIに反映します。
+         */
+        function updateStatus() {
+            if (gameOver) {
+                return;
+            }
+            
+            const color = currentPlayer === 1 ? '黒（あなた）' : '白（CPU）';
+            statusTextElement.textContent = `${color}の番です`;
+            
+            const indicatorClass = currentPlayer === 1 ? 'bg-gray-800 shadow-black-piece' : 'bg-white border border-gray-400 shadow-white-piece';
+            
+            playerIndicatorElement.className = `inline-block w-3 h-3 rounded-full mr-2 transition-colors duration-200 ${indicatorClass}`;
+        }
+
+        // ==========================================================
+        // 2. ゲームロジック (Game Logic)
+        // ==========================================================
+        
+        /**
+         * 指定されたマス(r, c)に石を配置し、ゲームを進行します。
+         */
+        function placeStone(r, c) {
+            if (gameOver || board[r][c] !== 0) {
+                return; 
+            }
+
+            board[r][c] = currentPlayer;
+            lastMove = { r, c }; 
+            
+            // 勝利判定
+            if (checkWin(r, c)) {
+                gameOver = true;
+                showModal(currentPlayer === 1 ? '黒（あなた）' : '白（CPU）');
+                return;
+            }
+
+            // 引き分け判定
+            if (isBoardFull()) {
+                gameOver = true;
+                showModal('引き分け');
+                return;
+            }
+
+            // ターン交代
+            currentPlayer = currentPlayer === 1 ? 2 : 1;
+            
+            // 盤面を再描画し、ステータスを更新
+            drawBoard();
+            drawPieces();
+            updateStatus();
+
+            // AIのターン処理
+            if (!gameOver && currentPlayer === 2) {
+                // 思考時間として少し待機
+                setTimeout(computerMove, 500); 
+            }
+        }
+
+        /**
+         * クリックイベントを処理し、石を置くマスを特定します。（ユーザー操作時のみ）
+         */
+        function handleCanvasClick(event) {
+            if (gameOver || currentPlayer === 2) return; 
+
+            // キャンバス内のクリック座標を取得
+            const rect = canvas.getBoundingClientRect();
+            const x = event.clientX - rect.left;
+            const y = event.clientY - rect.top;
+
+            // 座標をマス目インデックスに変換
+            let closestR = -1;
+            let closestC = -1;
+            let minDistance = Infinity;
+
+            for (let r = 0; r < BOARD_SIZE; r++) {
+                for (let c = 0; c < BOARD_SIZE; c++) {
+                    const pointX = boardPadding + c * cellSpacing;
+                    const pointY = boardPadding + r * cellSpacing;
+                    
+                    const dx = x - pointX;
+                    const dy = y - pointY;
+                    const distance = Math.sqrt(dx * dx + dy * dy);
+                    
+                    if (distance < stoneRadius * 1.5 && distance < minDistance) {
+                        minDistance = distance;
+                        closestR = r;
+                        closestC = c;
+                    }
+                }
+            }
+            
+            if (closestR !== -1) {
+                placeStone(closestR, closestC);
+            }
+        }
+
+        /**
+         * 指定された座標に置かれた石が勝利条件を満たしているか判定します。（5連のチェック）
+         */
+        function checkWin(r, c) {
+            const player = board[r][c];
+            const directions = [
+                [0, 1],   // 水平
+                [1, 0],   // 垂直
+                [1, 1],   // 右下斜め
+                [1, -1]   // 左下斜め
+            ];
+
+            for (const [dr, dc] of directions) {
+                // 軸上の連続数を計算 (正方向 + 負方向 + 中央の石1個)
+                const count = countLine(r, c, dr, dc, player) + countLine(r, c, -dr, -dc, player) + 1;
+                
+                if (count >= 5) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /**
+         * 指定された方向(dr, dc)に連続する同じ色の石の数を数えます。(チェック勝利用)
+         */
+        function countLine(r, c, dr, dc, player) {
+            let count = 0;
+            for (let i = 1; i < 5; i++) { 
+                const nr = r + dr * i;
+                const nc = c + dc * i;
+
+                if (nr >= 0 && nr < BOARD_SIZE && 
+                    nc >= 0 && nc < BOARD_SIZE && 
+                    board[nr][nc] === player) {
+                    count++;
+                } else {
+                    break;
+                }
+            }
+            return count;
+        }
+
+        /**
+         * 盤面が全て埋まっているかチェックします。
+         */
+        function isBoardFull() {
+            return board.every(row => row.every(cell => cell !== 0));
+        }
+
+        /**
+         * ゲームを初期状態に戻します。
+         */
+        function resetGame() {
+            board = Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(0));
+            currentPlayer = 1; // 黒から開始
+            gameOver = false;
+            lastMove = { r: -1, c: -1 }; 
+            
+            drawBoard();
+            drawPieces();
+            updateStatus();
+            
+            modal.classList.add('hidden'); 
+        }
+        
+        // ==========================================================
+        // 3. UI/イベントハンドラ (UI / Event Handlers)
+        // ==========================================================
+
+        /**
+         * 勝利メッセージモーダルを表示します。
+         */
+        function showModal(winner) {
+            if (winner === '引き分け') {
+                modalHeader.textContent = 'ゲーム終了';
+                modalText.textContent = '引き分けとなりました！';
+                modalHeader.className = 'text-3xl font-bold mb-4 text-gray-600';
+                modalCloseButton.textContent = 'リセットして再開';
+            } else {
+                modalHeader.textContent = winner.includes('CPU') ? '残念...' : '🎉 勝利！';
+                modalText.textContent = `${winner}の勝利です！`;
+                modalHeader.className = winner.includes('黒') ? 'text-3xl font-bold mb-4 text-green-600' : 'text-3xl font-bold mb-4 text-red-600';
+                modalCloseButton.textContent = 'もう一度プレイ';
+            }
+            modal.classList.remove('hidden');
+        }
+
+
+        // ==========================================================
+        // 4. 強化されたAIロジック (Enhanced Computer AI Logic)
+        // ==========================================================
+        
+        /**
+         * コンピューター（白番）が最善の一手を打ちます。
+         */
+        function computerMove() {
+            if (gameOver || currentPlayer !== 2) return;
+
+            let bestScore = -Infinity;
+            let bestMove = null;
+            const availableMoves = getAvailableMoves();
+
+            // すべての空きマスを評価する
+            for (const { r, c } of availableMoves) {
+                const score = getMoveScore(r, c);
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestMove = { r, c };
+                } 
+                // スコアが同じ場合は、ランダム性を加える (同じスコアの候補からランダムに選ぶ)
+                else if (score === bestScore && Math.random() < 0.5) {
+                    bestMove = { r, c };
+                }
+            }
+
+            if (bestMove) {
+                placeStone(bestMove.r, bestMove.c);
+            } else {
+                // 通常はありえないが、念のため引き分け処理
+                if (isBoardFull()) {
+                    gameOver = true;
+                    showModal('引き分け');
+                }
+            }
+        }
+
+        /**
+         * 指定されたマスに石を置いた場合の評価スコアを計算します。
+         */
+        function getMoveScore(r, c) {
+            // スコアをリセット
+            let score = 0;
+
+            // 1. 絶対的な勝利・阻止のチェック (一時的に石を置いてチェック)
+            
+            // CPUの即時勝利チェック (白番)
+            board[r][c] = 2; 
+            if (checkWin(r, c)) {
+                board[r][c] = 0; 
+                return SCORE_MAP.WIN; 
+            }
+            board[r][c] = 0;
+
+            // ユーザーの即時勝利阻止チェック (黒番)
+            board[r][c] = 1;
+            if (checkWin(r, c)) {
+                board[r][c] = 0; 
+                return SCORE_MAP.BLOCK_WIN; 
+            }
+            board[r][c] = 0;
+
+            // 2. 脅威の評価
+            
+            // CPUの攻撃的脅威を評価 (白)
+            board[r][c] = 2;
+            score += evaluateThreats(r, c, 2);
+            board[r][c] = 0;
+
+            // ユーザーの防御的脅威を評価 (黒) - 阻止の優先度を確保するため、評価値を乗算
+            board[r][c] = 1;
+            // 相手の脅威を阻止するスコアは、自身の攻撃スコアよりも僅かに低いが、同程度の重要性を持つ
+            score += evaluateThreats(r, c, 1) * 0.9; 
+            board[r][c] = 0;
+
+            // 3. 中央ボーナス (序盤の戦略的優位性)
+            const center = Math.floor(BOARD_SIZE / 2);
+            // 中央からの距離が近いほど高得点
+            const distance = Math.abs(r - center) + Math.abs(c - center);
+            score += Math.max(0, SCORE_MAP.CENTER_BONUS - distance * 10);
+            
+            return score;
+        }
+        
+        /**
+         * 指定されたマスに石を置いた場合に発生する脅威（オープンチェーン）を評価します。
+         */
+        function evaluateThreats(r, c, player) {
+            const directions = [[0, 1], [1, 0], [1, 1], [1, -1]];
+            let threatScore = 0;
+            
+            // 一時的に石を置く (getMoveScoreで既に一時的に置かれているはずだが、念のため)
+            // この関数は getMoveScore から呼ばれるため、石は既に置かれた状態で評価される
+
+            for (const [dr, dc] of directions) {
+                const chain = getChainInfo(r, c, dr, dc, player);
+                
+                // 脅威のスコアリング
+                if (chain.maxLen >= 5) {
+                    // 既にcheckWinで処理されているはずだが、保険として高得点
+                    threatScore += SCORE_MAP.WIN; 
+                }
+                
+                // オープンな四連 (次に勝利)
+                if (chain.maxLen === 4) {
+                    if (chain.openEnds === 2) {
+                        threatScore += SCORE_MAP.OPEN_FOUR * 2; // 両開き四連は非常に強力
+                    } else if (chain.openEnds === 1) {
+                        threatScore += SCORE_MAP.SEMI_FOUR; // 片開き四連
+                    }
+                }
+                
+                // オープンな三連 (将来の脅威)
+                if (chain.maxLen === 3) {
+                    if (chain.openEnds === 2) {
+                        threatScore += SCORE_MAP.OPEN_THREE; // 両開き三連は非常に強力
+                    } else if (chain.openEnds === 1) {
+                        threatScore += SCORE_MAP.SEMI_THREE; // 片開き三連
+                    }
+                }
+
+                // オープンな二連
+                if (chain.maxLen === 2 && chain.openEnds === 2) {
+                    threatScore += SCORE_MAP.OPEN_TWO;
+                }
+            }
+            
+            return threatScore;
+        }
+        
+        /**
+         * 指定された方向における連の長さと開いている端の数を分析します。
+         * AIのロジックの中核となる部分です。
+         */
+        function getChainInfo(r, c, dr, dc, player) {
+            let length = 1; // 中央の石(r, c)を含む
+            let openEnds = 0;
+            
+            // 1. 正の方向 (+dr, +dc) をチェック
+            let [len1, open1] = countConsecutive(r, c, dr, dc, player);
+            
+            // 2. 負の方向 (-dr, -dc) をチェック
+            let [len2, open2] = countConsecutive(r, c, -dr, -dc, player);
+
+            // 両方向の石の合計が連の長さとなる 
+            length = len1 + len2 + 1; 
+
+            // 両方向の開いた端の合計
+            openEnds = (open1 ? 1 : 0) + (open2 ? 1 : 0);
+            
+            return { maxLen: length, openEnds: openEnds };
+        }
+
+        /**
+         * 指定された方向から何個の石が続き、その先に空きがあるかをチェックします。
+         * @returns {[number, boolean]} [連続した石の数, その先に空きがあるか(true/false)]
+         */
+        function countConsecutive(startR, startC, dr, dc, player) {
+            let count = 0;
+            let is_open = false;
+            
+            for (let i = 1; i <= 4; i++) { // 最大4個先まで
+                const r = startR + dr * i;
+                const c = startC + dc * i;
+
+                // 盤面の外に出た場合
+                if (r < 0 || r >= BOARD_SIZE || c < 0 || c >= BOARD_SIZE) {
+                    is_open = false; // 盤の端は閉じている
+                    break;
+                }
+                
+                // 自分の石が続いている場合
+                if (board[r][c] === player) {
+                    count++;
+                } 
+                // 空きマスの場合
+                else if (board[r][c] === 0) {
+                    // この空きマスからさらに1マス先が盤面の範囲内かつ空きであれば、オープンとみなす
+                    // （より深い連の可能性を見るため）
+                    const nextR = r + dr;
+                    const nextC = c + dc;
+                    if (nextR >= 0 && nextR < BOARD_SIZE && nextC >= 0 && nextC < BOARD_SIZE) {
+                         // ここでは一旦、空きマスがあった時点でオープンとみなす。
+                         // 厳密な五目並べのオープン判定は複雑だが、AI強化のためこの簡易判定を採用。
+                        is_open = true;
+                    }
+                    break;
+                } 
+                // 相手の石の場合
+                else { 
+                    is_open = false; // 相手の石でブロックされている
+                    break;
+                }
+            }
+            
+            return [count, is_open];
+        }
+
+        /**
+         * 現在空いているマス目のリストを返します。
+         */
+        function getAvailableMoves() {
+            const moves = [];
+            for (let r = 0; r < BOARD_SIZE; r++) {
+                for (let c = 0; c < BOARD_SIZE; c++) {
+                    if (board[r][c] === 0) {
+                        moves.push({ r, c });
+                    }
+                }
+            }
+            return moves;
+        }
+
+
+        // イベントリスナーの設定
+        window.addEventListener('load', () => {
+            setupCanvas();
+            updateStatus();
+        });
+        
+        // ウィンドウサイズ変更時にキャンバスをリサイズ
+        window.addEventListener('resize', () => {
+            setupCanvas();
+            drawPieces(); // リサイズ後に再描画
+        });
+
+        // キャンバスクリックで石を配置
+        document.getElementById('gomoku-canvas').addEventListener('click', handleCanvasClick);
+
+        // リセットボタン
+        resetButton.addEventListener('click', resetGame);
+        
+        // モーダルクローズ/リセットボタン
+        modalCloseButton.addEventListener('click', resetGame);
+
+    </script>
+</body>
+</html>
